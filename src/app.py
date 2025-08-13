@@ -1,4 +1,4 @@
-from typing import Optional, List
+from typing import Optional, List, Generator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Depends, HTTPException
@@ -6,14 +6,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from .utils.db import init_db, get_session
-from .utils.db import get_prekey_bundle
 from .utils.security import hash_password, verify_password
 from .utils.jwt import encode as jwt_encode, decode_and_verify as jwt_decode
-from .utils.models import EncryptedMessage, User, UserDevice
-from .utils.models import SignedPreKey, OneTimePreKey
+from .utils.models import User
 from .utils.auth import get_current_user
-from typing import Generator
 from sqlalchemy.orm import Session
+from .utils import db as crud
 
 
 @asynccontextmanager
@@ -66,7 +64,7 @@ class LoginIn(BaseModel):
     password: str
 
 
-@app.post("/login", response_model=UserOut)
+@app.post("/login")
 def login(body: LoginIn, db: Session = Depends(get_db)):
     u = db.query(User).filter_by(username=body.username).first()
     if not u or not verify_password(body.password, u.password_hash):
@@ -108,156 +106,86 @@ def register_user(body: RegisterIn, db: Session = Depends(get_db)):
     u = User(username=body.username.strip(), password_hash=pw_hash, display_name=body.display_name)
     db.add(u)
     db.flush()
-    # 默认创建设备（device_id=1）
-    dev = UserDevice(user_id=u.id, device_id=1, registration_id=12345, identity_key_public="demo_identity_pub")
-    db.add(dev)
-    db.flush()
     return UserOut.from_model(u)
+    
 
 
-# ---- 发送加密消息（ciphertext 由客户端根据 Signal 算法生成） ----
-class SendEncryptedIn(BaseModel):
-    recipient_user_id: int
-    ciphertext: str
-    ratchet_header: str | None = None
-    message_type: str = "normal"
-    # Added context for new classes and endpoints
+class MessageIn(BaseModel):
+    peer_user_id: Optional[int] = None
+    content: str
 
+@app.post("/message/send")
+def send_message(body: MessageIn, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    content = (body.content or "").strip()
+    if not content:
+        raise HTTPException(status_code=400, detail="content empty")
+    conv = crud.get_or_create_conversation(db, user1_id=min(current.id, body.peer_user_id), user2_id=max(current.id, body.peer_user_id))
 
-class EncryptedMessageOut(BaseModel):
-    id: int
-    sender_user_id: int
-    recipient_user_id: int
-    ciphertext: str
-    created_at: str
-
-    @classmethod
-    def from_model(cls, m: EncryptedMessage):
-        return cls(
-            id=m.id,
-            sender_user_id=m.sender_user_id,
-            recipient_user_id=m.recipient_user_id,
-            ciphertext=m.ciphertext,
-            created_at=m.created_at.isoformat(),
-        )
-
-
-@app.post("/encrypted/send", response_model=EncryptedMessageOut)
-def send_encrypted(body: SendEncryptedIn, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if current.id == body.recipient_user_id:
-        raise HTTPException(status_code=400, detail="cannot send to self")
-    # 简单存在校验
-    if not db.get(User, body.recipient_user_id):
+    if conv.id is None:
         raise HTTPException(status_code=404, detail="user not found")
-    em = EncryptedMessage(
-        sender_user_id=current.id,
-        recipient_user_id=body.recipient_user_id,
-        ciphertext=body.ciphertext,
-        ratchet_header=body.ratchet_header,
-        message_type=body.message_type,
-    )
-    db.add(em)
-    db.flush()
-    return EncryptedMessageOut.from_model(em)
 
+    try:
+        msg = crud.create_message(db, conversation_id=conv.id, sender_id=current.id, content=content)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="conversation not found")
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="not a participant")
 
-@app.get("/encrypted/inbox", response_model=List[EncryptedMessageOut])
-def poll_encrypted(after_id: int = 0, limit: int = 50, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    q = (
-        db.query(EncryptedMessage)
-    .filter(EncryptedMessage.recipient_user_id == current.id, EncryptedMessage.id > after_id)
-        .order_by(EncryptedMessage.id.asc())
-        .limit(min(limit, 100))
-    )
-    rows = q.all()
-    return [EncryptedMessageOut.from_model(r) for r in rows]
+    return {"status": "success", "peer_user_id": body.peer_user_id, "message_id": msg.id, "time": msg.created_at.isoformat()}
 
-
-# -------------------- 设备注册 & 预键管理 --------------------
-class RegisterDeviceIn(BaseModel):
-    device_id: int | None = None
-    name: str | None = None
-    registration_id: int | None = None
-    identity_key_public: str
-
-
-@app.post("/device/register")
-def register_device(body: RegisterDeviceIn, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    # 计算 device_id
-    if body.device_id is None:
-        last = (
-            db.query(UserDevice.device_id)
-            .filter(UserDevice.user_id == current.id)
-            .order_by(UserDevice.device_id.desc())
-            .scalar()
+class MessageOut(BaseModel):
+    message_id: int
+    sender_id: int
+    content: str
+    time: str
+    @classmethod
+    def from_model(cls, m):
+        return cls(
+            message_id=m.id,
+            sender_id=m.sender_id,
+            content=m.content,
+            time=m.created_at.isoformat(),
         )
-        device_id = (last or 0) + 1
-    else:
-        device_id = body.device_id
-    reg_id = body.registration_id or (10000 + device_id)
-    dev = UserDevice(
-        user_id=current.id,
-        device_id=device_id,
-        name=body.name,
-        registration_id=reg_id,
-        identity_key_public=body.identity_key_public,
-        is_primary=(device_id == 1),
-    )
-    db.add(dev)
-    db.flush()
-    return {"device_id": dev.device_id, "id": dev.id}
+class MessageQuery(BaseModel):
+    peer_user_id: int
+    after_id: int = 0
+    limit: int = 50
 
+@app.post("/message/get", response_model=List[MessageOut])
+def get_messages(body: MessageQuery, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    conv = crud.get_or_create_conversation(db, user1_id=min(current.id, body.peer_user_id), user2_id=max(current.id, body.peer_user_id))
+    rows = crud.list_messages(db, conversation_id=conv.id, after_id=body.after_id, limit=body.limit)
+    return [MessageOut.from_model(r) for r in rows]
 
-class SignedPreKeyIn(BaseModel):
-    device_id: int
-    key_id: int
-    public_key: str
-    signature: str
+class UserList(BaseModel):
+    id: int
+    username: str
+    display_name: str
+    status: str
+    @classmethod
+    def from_model(cls, u: User):
+        return cls(id=u.id, 
+                   username=u.username, 
+                   display_name=u.display_name,
+                   status="online"
+            )
 
+@app.get("/user/list", response_model=List[UserList])
+def get_user(current: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    users = db.query(User).all()
+    return [UserList.from_model(u) for u in users]
 
-@app.post("/prekeys/signed")
-def upload_signed_prekey(body: SignedPreKeyIn, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    dev = db.get(UserDevice, body.device_id)
-    if not dev or dev.user_id != current.id:
-        raise HTTPException(status_code=404, detail="device not found")
-    spk = SignedPreKey(device_id=body.device_id, key_id=body.key_id, public_key=body.public_key, signature=body.signature)
-    db.add(spk)
-    db.flush()
-    return {"id": spk.id}
+class UserProfile(BaseModel):
+    id: int
+    username: str
+    display_name: str
+    @classmethod
+    def from_model(cls, u: User):
+        return cls(id=u.id, 
+                   username=u.username, 
+                   display_name=u.display_name,
+            )
 
-
-class OneTimePreKeysIn(BaseModel):
-    device_id: int
-    items: list[dict]
-
-
-@app.post("/prekeys/one-time")
-def upload_onetime_prekeys(body: OneTimePreKeysIn, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    dev = db.get(UserDevice, body.device_id)
-    if not dev or dev.user_id != current.id:
-        raise HTTPException(status_code=404, detail="device not found")
-    created = 0
-    for item in body.items:
-        key_id = int(item.get("key_id")) if item.get("key_id") is not None else None
-        public_key = item.get("public_key")
-        if key_id is None or not public_key:
-            continue
-        db.add(OneTimePreKey(device_id=body.device_id, key_id=key_id, public_key=public_key))
-        created += 1
-    return {"created": created}
-
-
-@app.get("/prekeys/bundle")
-def fetch_prekey_bundle(device_id: int, db: Session = Depends(get_db)):
-    res = get_prekey_bundle(db, device_id=device_id, consume_onetime=True)
-    if not res:
-        raise HTTPException(status_code=404, detail="device not found")
-    dev, spk, otpk = res
-    return {
-        "user_id": dev.user_id,
-        "device_id": dev.device_id,
-        "registration_id": dev.registration_id,
-        "identity_key": dev.identity_key_public,
-        "signed_prekey": None if not spk else {"key_id": spk.key_id, "public_key": spk.public_key, "signature": spk.signature},
-        "one_time_prekey": None if not otpk else {"key_id": otpk.key_id, "public_key": otpk.public_key},
-    }
+@app.get("/user/profile", response_model=UserProfile)
+def get_user_profile(current: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return UserProfile.from_model(current)

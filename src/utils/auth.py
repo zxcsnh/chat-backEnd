@@ -5,14 +5,14 @@ from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
 
 from .jwt import decode_and_verify as jwt_decode
-from .db import get_session
+from .db import get_db_session
 from .models import User
 
 # 使用简单的 Bearer 方案获取 token，再用我们的 jwt_decode 校验
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/login")
 
 
-def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_session)) -> User:
+def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db_session)) -> User:
     try:
         payload = jwt_decode(token)
     except Exception:
