@@ -1,4 +1,5 @@
-"""密码哈希与校验工具（使用 cryptography PBKDF2-HMAC-SHA256）。
+"""
+密码哈希与校验工具（使用 cryptography PBKDF2-HMAC-SHA256）。
 
 存储格式：
     pbkdf2_sha256$<iterations>$<salt_b64>$<dk_b64>
