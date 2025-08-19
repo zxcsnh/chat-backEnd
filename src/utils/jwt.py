@@ -4,6 +4,7 @@ Env:
   JWT_SECRET: HMAC secret (required for verification/issuing; default dev secret).
   JWT_EXPIRE_MINUTES: default expiration minutes (int), default 60.
 """
+
 from __future__ import annotations
 
 import os
@@ -28,7 +29,12 @@ def _b64url_decode(s: str) -> bytes:
     return base64.urlsafe_b64decode(s + pad)
 
 
-def encode(payload: Dict[str, Any], *, secret: Optional[str] = None, exp_minutes: Optional[int] = None) -> str:
+def encode(
+    payload: Dict[str, Any],
+    *,
+    secret: Optional[str] = None,
+    exp_minutes: Optional[int] = None,
+) -> str:
     secret = (secret or _DEFAULT_SECRET).encode("utf-8")
     header = {"alg": ALG, "typ": "JWT"}
     payload = dict(payload)
@@ -36,8 +42,12 @@ def encode(payload: Dict[str, Any], *, secret: Optional[str] = None, exp_minutes
         exp_minutes = _DEFAULT_EXPIRE_MIN
     if exp_minutes:
         payload.setdefault("exp", int(time.time()) + exp_minutes * 60)
-    header_b64 = _b64url_encode(json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8"))
-    payload_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=False).encode("utf-8"))
+    header_b64 = _b64url_encode(
+        json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    )
+    payload_b64 = _b64url_encode(
+        json.dumps(payload, separators=(",", ":"), sort_keys=False).encode("utf-8")
+    )
     signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
     sig = hmac.new(secret, signing_input, hashlib.sha256).digest()
     sig_b64 = _b64url_encode(sig)
@@ -66,5 +76,6 @@ def decode_and_verify(token: str, *, secret: Optional[str] = None) -> Dict[str, 
     if exp is not None and int(time.time()) > int(exp):
         raise ValueError("token expired")
     return payload
+
 
 __all__ = ["encode", "decode_and_verify"]

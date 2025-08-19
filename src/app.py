@@ -12,6 +12,7 @@ from .utils.models import User
 from .utils.auth import get_current_user
 from sqlalchemy.orm import Session
 from .utils import db as crud
+from datetime import datetime, timezone, timedelta
 
 
 @asynccontextmanager
@@ -33,16 +34,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 @app.get("/")
 def root():
     return {"message": "Hello FastAPI"}
+
 
 def get_db() -> Generator[Session, None, None]:
     with get_session() as session:
         yield session
 
 
-# ---- 简化：注册用户（仅用户名+密码哈希，演示用，不做实际加密） ----
 class RegisterIn(BaseModel):
     username: str
     password: str
@@ -71,12 +73,15 @@ def login(body: LoginIn, db: Session = Depends(get_db)):
         raise HTTPException(status_code=401, detail="invalid credentials")
     # issue JWT
     token = jwt_encode({"sub": str(u.id), "username": u.username})
-    # 将 token 放在响应头或响应体，这里简化放在头部与体内都返回
-    from fastapi import Response
+    # from fastapi import Response
+
     user_out = UserOut.from_model(u)
-    # 直接返回 JSON 附带 token 字段（不改变 response_model，保持轻量）
-    # FastAPI 会根据 response_model 过滤字段，因此我们改成返回 dict
-    return {"id": user_out.id, "username": user_out.username, "display_name": user_out.display_name, "token": token}
+    return {
+        "id": user_out.id,
+        "username": user_out.username,
+        "display_name": user_out.display_name,
+        "token": token,
+    }
 
 
 @app.post("/register", response_model=UserOut)
@@ -87,7 +92,11 @@ def register_user(body: RegisterIn, db: Session = Depends(get_db)):
     if exists:
         raise HTTPException(status_code=400, detail="username exist")
     pw_hash = hash_password(body.password)
-    u = User(username=body.username.strip(), password_hash=pw_hash, display_name=body.display_name)
+    u = User(
+        username=body.username.strip(),
+        password_hash=pw_hash,
+        display_name=body.display_name,
+    )
     db.add(u)
     db.flush()
     return UserOut.from_model(u)
@@ -98,6 +107,7 @@ class UserList(BaseModel):
     username: str
     display_name: str
     status: str
+
     @classmethod
     def from_model(cls, u: User, *, is_online: bool = False):
         return cls(
@@ -107,28 +117,60 @@ class UserList(BaseModel):
             status="online" if is_online else "offline",
         )
 
+
 @app.get("/user/list", response_model=List[UserList])
 def get_user(current: User = Depends(get_current_user), db: Session = Depends(get_db)):
     users = db.query(User).filter(User.id != current.id).all()
     # 依据 WebSocket 活跃连接判断在线状态
-    online_ids = set(manager.online_user_ids()) if 'manager' in globals() else set()
+    online_ids = set(manager.online_user_ids()) if "manager" in globals() else set()
     return [UserList.from_model(u, is_online=(u.id in online_ids)) for u in users]
+
 
 class UserProfile(BaseModel):
     id: int
     username: str
     display_name: str
+
     @classmethod
     def from_model(cls, u: User):
-        return cls(id=u.id, 
-                   username=u.username, 
-                   display_name=u.display_name,
-            )
+        return cls(
+            id=u.id,
+            username=u.username,
+            display_name=u.display_name,
+        )
+
 
 @app.get("/user/profile", response_model=UserProfile)
-def get_user_profile(current: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_user_profile(
+    current: User = Depends(get_current_user), db: Session = Depends(get_db)
+):
     return UserProfile.from_model(current)
 
+
+# 固定上海时区
+def to_iso(dt_or_str) -> str:
+    """
+    将 datetime 或 ISO8601 字符串 (UTC) 转换为上海时区的 ISO 格式字符串
+    """
+    if isinstance(dt_or_str, str):
+        # 解析字符串
+        try:
+            # 自动解析带时区的 ISO 格式字符串
+            dt = datetime.fromisoformat(dt_or_str.replace("Z", "+00:00"))
+        except ValueError as e:
+            raise ValueError(f"无法解析时间字符串: {dt_or_str}") from e
+    elif isinstance(dt_or_str, datetime):
+        dt = dt_or_str
+    else:
+        raise TypeError("输入必须是 datetime 或 str 类型")
+
+    # 如果没有时区信息，默认当成 UTC
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+
+    # 转换到上海时区
+    dt_shanghai = dt.astimezone(timezone(timedelta(hours=8)))
+    return dt_shanghai.isoformat()
 
 # -------------------- WebSocket: 在线转发 --------------------
 class ConnectionManager:
@@ -173,7 +215,9 @@ async def ws_endpoint(websocket: WebSocket):
     # token 支持两种方式：?token=... 或 headers[authorization] = Bearer ...
     token: Optional[str] = websocket.query_params.get("token")
     if not token:
-        auth = websocket.headers.get("authorization") or websocket.headers.get("Authorization")
+        auth = websocket.headers.get("authorization") or websocket.headers.get(
+            "Authorization"
+        )
         if auth and auth.lower().startswith("bearer "):
             token = auth.split(" ", 1)[1]
 
@@ -209,109 +253,162 @@ async def ws_endpoint(websocket: WebSocket):
             if msg_type == "msg/send":
                 content = (data.get("content") or "").strip()
                 if not content:
-                    await websocket.send_json({"type": "error", "detail": "content empty"})
+                    await websocket.send_json(
+                        {"type": "error", "detail": "content empty"}
+                    )
                     continue
 
                 conversation_id = data.get("conversation_id")
-                peer_user_id = data.get("peer_user_id")
+                recipient = data.get("recipient")
 
                 # 计算/获取会话ID
                 if conversation_id is None:
-                    if not isinstance(peer_user_id, int) or peer_user_id == user_id:
-                        await websocket.send_json({"type": "error", "detail": "peer_user_id invalid"})
+                    if not isinstance(recipient, int) or recipient == user_id:
+                        await websocket.send_json(
+                            {"type": "error", "detail": "recipient invalid"}
+                        )
                         continue
                     with get_session() as s:
                         try:
-                            conv = crud.get_or_create_conversation(s, user1_id=min(user_id, peer_user_id), user2_id=max(user_id, peer_user_id))
+                            conv = crud.get_or_create_conversation(
+                                s,
+                                user1_id=min(user_id, recipient),
+                                user2_id=max(user_id, recipient),
+                            )
                             conversation_id = conv.id
                         except ValueError:
-                            await websocket.send_json({"type": "error", "detail": "user not found"})
+                            await websocket.send_json(
+                                {"type": "error", "detail": "user not found"}
+                            )
                             continue
 
                 # 创建消息并尝试在线转发
                 with get_session() as s:
                     try:
-                        m = crud.create_message(s, conversation_id=conversation_id, sender_id=user_id, content=content)
+                        m = crud.create_message(
+                            s,
+                            conversation_id=conversation_id,
+                            sender_id=user_id,
+                            content=content,
+                        )
                     except ValueError:
-                        await websocket.send_json({"type": "error", "detail": "conversation not found"})
+                        await websocket.send_json(
+                            {"type": "error", "detail": "conversation not found"}
+                        )
                         continue
                     except PermissionError:
-                        await websocket.send_json({"type": "error", "detail": "not a participant"})
+                        await websocket.send_json(
+                            {"type": "error", "detail": "not a participant"}
+                        )
                         continue
 
-                delivered = await manager.send_to(m.recipient_id, {
-                    "type": "msg/recv",
-                    "conversation_id": conversation_id,
-                    "sender_id": user_id,
-                    "content": content,
-                    "message_id": m.id,
-                    "time": m.created_at.isoformat(),
-                })
-                await websocket.send_json({
-                    "type": "msg/sent",
-                    "conversation_id": conversation_id,
-                    "peer_user_id": m.recipient_id,
-                    "message_id": m.id,
-                    "delivered": bool(delivered),
-                    "content": content,
-                    "time": m.created_at.isoformat(),
-                })
+                delivered = await manager.send_to(
+                    m.recipient_id,
+                    {
+                        "type": "msg/recv",
+                        "conversation_id": conversation_id,
+                        "sender_id": user_id,
+                        "content": content,
+                        "message_id": m.id,
+                        "time": m.created_at.isoformat(),
+                    },
+                )
+                await websocket.send_json(
+                    {
+                        "type": "msg/sent",
+                        "conversation_id": conversation_id,
+                        "recipient": m.recipient_id,
+                        "message_id": m.id,
+                        "delivered": bool(delivered),
+                        "content": content,
+                        "time": m.created_at.isoformat(),
+                    }
+                )
                 continue
 
             # --- WS 历史消息拉取 ---
             if msg_type == "msg/get":
                 conversation_id = data.get("conversation_id")
-                peer_user_id = data.get("peer_user_id")
+                recipient = data.get("recipient")
                 after_id = int(data.get("after_id") or 0)
                 limit = int(data.get("limit") or 50)
 
                 if conversation_id is None:
-                    if not isinstance(peer_user_id, int) or peer_user_id == user_id:
-                        await websocket.send_json({"type": "error", "detail": "peer_user_id invalid"})
+                    if not isinstance(recipient, int) or recipient == user_id:
+                        await websocket.send_json(
+                            {"type": "error", "detail": "recipient invalid"}
+                        )
                         continue
                     with get_session() as s:
                         try:
-                            conv = crud.get_or_create_conversation(s, user1_id=min(user_id, peer_user_id), user2_id=max(user_id, peer_user_id))
+                            conv = crud.get_or_create_conversation(
+                                s,
+                                user1_id=min(user_id, recipient),
+                                user2_id=max(user_id, recipient),
+                            )
                             conversation_id = conv.id
                         except ValueError:
-                            await websocket.send_json({"type": "error", "detail": "user not found"})
+                            await websocket.send_json(
+                                {"type": "error", "detail": "user not found"}
+                            )
                             continue
 
                 # 权限：必须为会话成员
                 with get_session() as s:
                     convs = crud.list_conversations(s, user_id=user_id, limit=500)
                     if not any(c.id == conversation_id for c in convs):
-                        await websocket.send_json({"type": "error", "detail": "not a participant"})
+                        await websocket.send_json(
+                            {"type": "error", "detail": "not a participant"}
+                        )
                         continue
-                    rows = crud.list_messages(s, conversation_id=conversation_id, after_id=after_id, limit=limit)
+                    rows = crud.list_messages(
+                        s,
+                        conversation_id=conversation_id,
+                        after_id=after_id,
+                        limit=limit,
+                    )
 
-                items = [{
-                    "message_id": r.id,
-                    "conversation_id": r.conversation_id,
-                    "sender_id": r.sender_id,
-                    "recipient_id": r.recipient_id,
-                    "content": r.content,
-                    "time": r.created_at.isoformat(),
-                    "delivered_at": (r.delivered_at.isoformat() if r.delivered_at else None),
-                    "read_at": (r.read_at.isoformat() if r.read_at else None),
-                    "is_deleted": r.is_deleted,
-                } for r in rows]
-                await websocket.send_json({
-                    "type": "msg/list",
-                    "conversation_id": conversation_id,
-                    "items": items,
-                })
+                items = [
+                    {
+                        "message_id": r.id,
+                        "conversation_id": r.conversation_id,
+                        "sender_id": r.sender_id,
+                        "recipient_id": r.recipient_id,
+                        "content": r.content,
+                        "time": to_iso(r.created_at),
+                        "delivered_at": to_iso(r.delivered_at) if r.delivered_at else None,
+                        "read_at": to_iso(r.read_at) if r.read_at else None,
+                        "is_deleted": r.is_deleted,
+                    }
+                    for r in rows
+                ]
+                await websocket.send_json(
+                    {
+                        "type": "msg/list",
+                        "conversation_id": conversation_id,
+                        "items": items,
+                    }
+                )
                 continue
             if msg_type[:4] == "e2ee":
                 # --- 向后兼容：纯在线转发 ---
-                peer_user_id = data.get("peer_user_id")
-                ok = await manager.send_to(peer_user_id, data)
+                recipient = data.get("recipient")
+                ok = await manager.send_to(recipient, data)
                 if not ok:
-                    await websocket.send_json({"type": "error", "detail": "recipient offline", "peer_user_id": peer_user_id})
-                await websocket.send_json({
-                    "type": "welcome",
-                })
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "detail": "recipient offline",
+                            "recipient": recipient,
+                        }
+                    )
+                await websocket.send_json(
+                    {
+                        "type": "welcome",
+                    }
+                )
     except WebSocketDisconnect:
         pass
     finally:
         manager.disconnect(user_id)
+

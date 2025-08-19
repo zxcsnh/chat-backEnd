@@ -28,7 +28,9 @@ class User(Base):
     # 主键ID
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     # 唯一用户名（登录标识）
-    username: Mapped[str] = mapped_column(String(50), unique=True, nullable=False, index=True)
+    username: Mapped[str] = mapped_column(
+        String(50), unique=True, nullable=False, index=True
+    )
     # 展示昵称（可为空）
     display_name: Mapped[Optional[str]] = mapped_column(String(80))
     # 密码哈希
@@ -114,8 +116,12 @@ class Conversation(Base):
         DateTime(timezone=True), index=True
     )
 
-    user_a: Mapped[User] = relationship(back_populates="conversations_as_a", foreign_keys=[user_a_id])
-    user_b: Mapped[User] = relationship(back_populates="conversations_as_b", foreign_keys=[user_b_id])
+    user_a: Mapped[User] = relationship(
+        back_populates="conversations_as_a", foreign_keys=[user_a_id]
+    )
+    user_b: Mapped[User] = relationship(
+        back_populates="conversations_as_b", foreign_keys=[user_b_id]
+    )
 
     messages: Mapped[list["Message"]] = relationship(
         back_populates="conversation",
@@ -155,13 +161,21 @@ class Message(Base):
         default=lambda: datetime.now(timezone.utc),
         nullable=False,
     )
-    delivered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), index=True)
-    read_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), index=True)
+    delivered_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), index=True
+    )
+    read_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), index=True
+    )
     is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     conversation: Mapped[Conversation] = relationship(back_populates="messages")
-    sender: Mapped[User] = relationship(back_populates="messages_sent", foreign_keys=[sender_id])
-    recipient: Mapped[User] = relationship(back_populates="messages_received", foreign_keys=[recipient_id])
+    sender: Mapped[User] = relationship(
+        back_populates="messages_sent", foreign_keys=[sender_id]
+    )
+    recipient: Mapped[User] = relationship(
+        back_populates="messages_received", foreign_keys=[recipient_id]
+    )
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"<Message id={self.id} conv={self.conversation_id} from={self.sender_id} to={self.recipient_id}>"

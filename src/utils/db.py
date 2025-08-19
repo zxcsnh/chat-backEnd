@@ -16,14 +16,18 @@ DEFAULT_SQLITE_PATH = os.path.abspath(DEFAULT_SQLITE_PATH)
 #   sqlite:///./relative.db
 #   postgresql+psycopg://user:pass@host:5432/dbname
 #   mysql://user:pass@host:3306/dbname
-DATABASE_URL = os.getenv("DATABASE_URL") or f"sqlite:///{DEFAULT_SQLITE_PATH}"  # 3 slashes for absolute
+DATABASE_URL = (
+    os.getenv("DATABASE_URL") or f"sqlite:///{DEFAULT_SQLITE_PATH}"
+)  # 3 slashes for absolute
 
 if DATABASE_URL.startswith("sqlite"):
     db_file = DATABASE_URL.split("sqlite:///")[-1]
     os.makedirs(os.path.dirname(db_file), exist_ok=True)
 
+
 class Base(DeclarativeBase):
     pass
+
 
 engine = create_engine(
     DATABASE_URL,
@@ -36,6 +40,7 @@ SessionLocal = sessionmaker(bind=engine, expire_on_commit=False, class_=Session)
 def init_db() -> None:
     """Create tables (idempotent)."""
     from . import models
+
     Base.metadata.create_all(bind=engine)
 
 
@@ -56,6 +61,7 @@ def get_session() -> Generator[Session, None, None]:
 def get_db_session() -> Generator[Session, None, None]:
     with get_session() as s:
         yield s
+
 
 # ---------------------------------------------------------------------------
 # CRUD 封装（直接操作 ORM，供 API/服务层调用）
@@ -84,6 +90,7 @@ def get_or_create_conversation(session: Session, *, user1_id: int, user2_id: int
     Guarantees user_a_id < user_b_id.
     """
     from . import models
+
     a, b = _normalize_pair(user1_id, user2_id)
     # ensure users exist
     if not session.get(models.User, a) or not session.get(models.User, b):
@@ -102,17 +109,29 @@ def get_or_create_conversation(session: Session, *, user1_id: int, user2_id: int
 
 def list_conversations(session: Session, *, user_id: int, limit: int = 50):
     from . import models
+
     stmt = (
         select(models.Conversation)
-        .where(or_(models.Conversation.user_a_id == user_id, models.Conversation.user_b_id == user_id))
-        .order_by(models.Conversation.last_message_at.desc().nullslast(), models.Conversation.id.desc())
+        .where(
+            or_(
+                models.Conversation.user_a_id == user_id,
+                models.Conversation.user_b_id == user_id,
+            )
+        )
+        .order_by(
+            models.Conversation.last_message_at.desc().nullslast(),
+            models.Conversation.id.desc(),
+        )
         .limit(min(limit, 200))
     )
     return session.execute(stmt).scalars().all()
 
 
-def delete_conversation(session: Session, *, conversation_id: int, by_user_id: int) -> bool:
+def delete_conversation(
+    session: Session, *, conversation_id: int, by_user_id: int
+) -> bool:
     from . import models
+
     conv = session.get(models.Conversation, conversation_id)
     if not conv:
         return False
@@ -122,8 +141,11 @@ def delete_conversation(session: Session, *, conversation_id: int, by_user_id: i
     return True
 
 
-def create_message(session: Session, *, conversation_id: int, sender_id: int, content: str):
+def create_message(
+    session: Session, *, conversation_id: int, sender_id: int, content: str
+):
     from . import models
+
     conv = session.get(models.Conversation, conversation_id)
     if not conv:
         raise ValueError("conversation not found")
@@ -142,19 +164,28 @@ def create_message(session: Session, *, conversation_id: int, sender_id: int, co
     return msg
 
 
-def list_messages(session: Session, *, conversation_id: int, after_id: int = 0, limit: int = 50):
+def list_messages(
+    session: Session, *, conversation_id: int, after_id: int = 0, limit: int = 50
+):
     from . import models
+
     stmt = (
         select(models.Message)
-        .where(models.Message.conversation_id == conversation_id, models.Message.id > after_id)
+        .where(
+            models.Message.conversation_id == conversation_id,
+            models.Message.id > after_id,
+        )
         .order_by(models.Message.id.asc())
         .limit(min(limit, 200))
     )
     return session.execute(stmt).scalars().all()
 
 
-def mark_messages_delivered(session: Session, *, message_ids: list[int], recipient_id: int) -> int:
+def mark_messages_delivered(
+    session: Session, *, message_ids: list[int], recipient_id: int
+) -> int:
     from . import models
+
     if not message_ids:
         return 0
     count = 0
@@ -172,6 +203,7 @@ def mark_messages_delivered(session: Session, *, message_ids: list[int], recipie
 
 def mark_message_read(session: Session, *, message_id: int, user_id: int) -> bool:
     from . import models
+
     m = session.get(models.Message, message_id)
     if not m:
         return False
@@ -184,6 +216,7 @@ def mark_message_read(session: Session, *, message_id: int, user_id: int) -> boo
 
 def soft_delete_message(session: Session, *, message_id: int, by_user_id: int) -> bool:
     from . import models
+
     m = session.get(models.Message, message_id)
     if not m:
         return False
@@ -192,4 +225,3 @@ def soft_delete_message(session: Session, *, message_id: int, by_user_id: int) -
     if not m.is_deleted:
         m.is_deleted = True
     return True
-

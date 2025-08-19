@@ -9,6 +9,7 @@
     - iterations 可依据性能再调优（默认 120_000）。
     - verify_password 在登录/鉴权时使用。
 """
+
 from __future__ import annotations
 
 import os
@@ -22,7 +23,7 @@ import hmac
 ALGORITHM = "pbkdf2_sha256"
 DEFAULT_ITERATIONS = int(os.getenv("PASSWORD_HASH_ITERATIONS", "120000"))
 SALT_LEN = 16  # 可调
-DK_LEN = 32    # 256-bit
+DK_LEN = 32  # 256-bit
 
 
 def _b64e(data: bytes) -> str:
@@ -30,7 +31,7 @@ def _b64e(data: bytes) -> str:
 
 
 def _b64d(data: str) -> bytes:
-    padding = '=' * (-len(data) % 4)
+    padding = "=" * (-len(data) % 4)
     return base64.urlsafe_b64decode(data + padding)
 
 
@@ -74,5 +75,6 @@ def verify_password(password: str, stored: str) -> bool:
         return False
     # 常量时间比较
     return hmac.compare_digest(dk_new, dk_stored)
+
 
 __all__ = ["hash_password", "verify_password"]
