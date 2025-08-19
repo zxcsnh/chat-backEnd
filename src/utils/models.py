@@ -37,6 +37,8 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(255))
     # 用户状态：normal / banned 等
     status: Mapped[str] = mapped_column(String(20), default="normal", nullable=False)
+    # 签名公钥
+    pubkey: Mapped[str] = mapped_column(String(255), nullable=True)
     # 创建时间（UTC）
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

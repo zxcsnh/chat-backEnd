@@ -107,6 +107,7 @@ class UserList(BaseModel):
     username: str
     display_name: str
     status: str
+    pubkey: Optional[str] = None
 
     @classmethod
     def from_model(cls, u: User, *, is_online: bool = False):
@@ -115,6 +116,7 @@ class UserList(BaseModel):
             username=u.username,
             display_name=u.display_name,
             status="online" if is_online else "offline",
+            pubkey=u.pubkey,
         )
 
 
@@ -124,6 +126,25 @@ def get_user(current: User = Depends(get_current_user), db: Session = Depends(ge
     # 依据 WebSocket 活跃连接判断在线状态
     online_ids = set(manager.online_user_ids()) if "manager" in globals() else set()
     return [UserList.from_model(u, is_online=(u.id in online_ids)) for u in users]
+
+
+class PubkeyBody(BaseModel):
+    pubkey: str
+
+@app.post("/user/sign-pubkey")
+def set_pubkey(
+    body: PubkeyBody,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    # 更新 pubkey
+    current.pubkey = body.pubkey
+    db.commit()
+
+    return {
+        "detail": "pubkey set successfully",
+        "pubkey": current.pubkey
+    }
 
 
 class UserProfile(BaseModel):
@@ -171,6 +192,7 @@ def to_iso(dt_or_str) -> str:
     # 转换到上海时区
     dt_shanghai = dt.astimezone(timezone(timedelta(hours=8)))
     return dt_shanghai.isoformat()
+
 
 # -------------------- WebSocket: 在线转发 --------------------
 class ConnectionManager:
@@ -376,7 +398,9 @@ async def ws_endpoint(websocket: WebSocket):
                         "recipient_id": r.recipient_id,
                         "content": r.content,
                         "time": to_iso(r.created_at),
-                        "delivered_at": to_iso(r.delivered_at) if r.delivered_at else None,
+                        "delivered_at": (
+                            to_iso(r.delivered_at) if r.delivered_at else None
+                        ),
                         "read_at": to_iso(r.read_at) if r.read_at else None,
                         "is_deleted": r.is_deleted,
                     }
@@ -411,4 +435,3 @@ async def ws_endpoint(websocket: WebSocket):
         pass
     finally:
         manager.disconnect(user_id)
-
